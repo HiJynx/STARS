@@ -20,7 +20,7 @@ This is a **defensive remediation-verification** utility. It is intentionally
 - ❌ It sends **no traffic** to any remote host. No probing, no host lists.
 - ❌ It sends **no crafted or exploit payloads** and never triggers the vulnerable code path.
 - ❌ It has **no rate-limit / IDS / firewall evasion** of any kind.
-- ✅ It only **reads a file version** (and, optionally, lists installed hotfixes) on the local machine.
+- ✅ It only **reads a file version** (and, optionally, lists installed hotfixes or inspects loaded modules) on the local machine.
 
 If you want to know whether a host is vulnerable, the safe and reliable answer is
 the engine's build number — not running code on the target to find out. STARS is
@@ -71,6 +71,8 @@ single global threshold, so an unpatched host that happens to sit above a
 - Python 3.6+
 - Windows, for auto-discovery and file-version reading (uses only the standard
   library via `ctypes`). The `--version` evaluation mode runs on any OS.
+- `--check-running` and `--check-kb` shell out to PowerShell; `--check-running`
+  additionally needs an **elevated** prompt to read other processes' modules.
 
 ## Usage
 
@@ -80,6 +82,10 @@ python STARS.py
 
 # Also list relevant installed hotfixes (informational)
 python STARS.py --check-kb
+
+# Also flag live IIS workers still running a pre-fix engine in memory
+# (catches "patched on disk but never restarted"; run from an elevated prompt)
+python STARS.py --check-running
 
 # Check one specific assembly
 python STARS.py --dll "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
@@ -125,6 +131,21 @@ from `Get-HotFix`. STARS therefore:
 4. Reports the worst status across all engines found.
 
 `--check-kb` is offered as a secondary, informational signal only.
+
+### `--check-running`: catching "patched but not restarted"
+
+Updating the file on disk is not enough on its own. Running IIS worker processes
+(`w3wp.exe`) keep the old `System.Web.dll` mapped in memory until the app pool is
+recycled or the server restarts — so a freshly patched box can stay exploitable
+until it is bounced.
+
+With `--check-running`, STARS enumerates live `w3wp.exe` workers, reads the
+`System.Web.dll` each one actually has loaded, and runs those versions through the
+same verdict logic. A worker still on a pre-fix build is reported as `VULNERABLE`
+and folded into the overall result, with guidance to **restart the server / recycle
+the app pool**. This is read-only, but reading another process's loaded modules
+requires an **elevated (Administrator)** prompt; workers it cannot open are
+reported as `UNKNOWN` with that hint.
 
 ## References
 

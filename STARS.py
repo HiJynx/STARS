@@ -28,6 +28,8 @@ What this tool deliberately does NOT do:
 Usage:
     python STARS.py                      # auto-discover on this Windows host
     python STARS.py --check-kb           # also list relevant installed hotfixes
+    python STARS.py --check-running      # also flag live w3wp workers on an old engine
+                                         #   (run elevated; catches "patched but not restarted")
     python STARS.py --dll "C:\\path\\System.Web.dll"   # check a specific file
     python STARS.py --version 4.8.4813.0 # evaluate a version string you read elsewhere
     python STARS.py --min-version 4.8.4813.0 --dll ...  # override the threshold
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 # --- Known fixed builds -------------------------------------------------------
@@ -89,16 +92,37 @@ RELEVANT_KBS = [
 
 
 class Finding:
-    def __init__(self, path, version, family, verdict, detail):
+    def __init__(self, path, version, family, verdict, detail, kind="disk"):
         self.path = path
         self.version = version        # tuple[int,int,int,int] or None
         self.family = family
         self.verdict = verdict        # "PATCHED" | "VULNERABLE" | "UNKNOWN"
         self.detail = detail
+        self.kind = kind              # "disk" | "running"
 
 
 def vtext(v):
     return ".".join(str(x) for x in v) if v else "unknown"
+
+
+_VER_RE = re.compile(r"\d+(?:\.\d+){1,3}")
+
+
+def version_from_string(s):
+    """Extract the leading numeric version from a (possibly decorated) string.
+
+    Windows FileVersion often carries trailing text, e.g.
+    '4.8.4761.0 built by: NET48REL1LAST_B'. We keep only the dotted number.
+    """
+    if not s:
+        return None
+    m = _VER_RE.match(s.strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(0).split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts[:4])
 
 
 # --- Reading the file version (Windows, pure stdlib via ctypes) ---------------
@@ -216,6 +240,61 @@ def discover_engine_paths():
     return found
 
 
+def check_running_modules(min_override=None):
+    """Inspect live w3wp.exe workers for the System.Web.dll they have loaded.
+
+    A box can be patched on disk yet still run the old engine because existing
+    IIS worker processes keep the pre-fix System.Web.dll mapped until the app
+    pool is recycled or the server restarts. This returns Finding objects (one
+    per worker that has the engine loaded) so a not-yet-restarted host is not
+    reported as safe. Read-only; requires elevation to read other processes'
+    modules. Windows only.
+    """
+    findings = []
+    if os.name != "nt":
+        return findings  # caller prints a skip note
+    import subprocess
+
+    ps = (
+        "Get-Process -Name w3wp -ErrorAction SilentlyContinue | ForEach-Object { "
+        "$p=$_; try { "
+        "$p.Modules | Where-Object { $_.ModuleName -ieq 'System.Web.dll' } | "
+        "ForEach-Object { \"$($p.Id)|$($_.FileName)|$($_.FileVersionInfo.FileVersion)\" } "
+        "} catch { \"$($p.Id)|ACCESS_DENIED|\" } }"
+    )
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # pragma: no cover
+        return [Finding("w3wp enumeration", None, "running worker", "UNKNOWN",
+                        "could not enumerate worker modules: %s" % exc,
+                        kind="running")]
+
+    lines = [ln for ln in out.stdout.splitlines() if ln.strip()]
+    for line in lines:
+        parts = line.split("|")
+        if len(parts) < 2:
+            continue
+        pid, fpath = parts[0], parts[1]
+        rawver = parts[2] if len(parts) > 2 else ""
+        label = "w3wp PID %s - loaded System.Web.dll" % pid
+        if fpath == "ACCESS_DENIED":
+            findings.append(Finding(label, None, "running worker", "UNKNOWN",
+                                    "access denied reading this process; re-run "
+                                    "from an elevated (Administrator) prompt",
+                                    kind="running"))
+            continue
+        v = version_from_string(rawver)
+        fam, verdict, detail = classify(v, min_override)
+        label = "w3wp PID %s - loaded %s" % (pid, fpath)
+        if verdict == "VULNERABLE":
+            detail += (" -- a running worker is still using the pre-fix engine; "
+                       "RESTART the server (or recycle the app pool) to load the "
+                       "patched build")
+        findings.append(Finding(label, v, fam, verdict, detail, kind="running"))
+    return findings
+
+
 def check_kb():
     """Print relevant installed hotfixes (informational, read-only)."""
     if os.name != "nt":
@@ -256,6 +335,8 @@ def report(findings):
     worst = "PATCHED"
     for f in findings:
         print("\nEngine: %s" % f.path)
+        print("  Source       : %s" % ("running worker process" if f.kind == "running"
+                                        else "on-disk file"))
         print("  ASP.NET line : %s" % f.family)
         print("  File version : %s" % vtext(f.version))
         print("  Verdict      : %s" % f.verdict)
@@ -307,6 +388,9 @@ def main(argv=None):
                     help="override the fixed-build threshold for the comparison")
     ap.add_argument("--check-kb", action="store_true",
                     help="also list relevant installed hotfixes (Windows only)")
+    ap.add_argument("--check-running", action="store_true",
+                    help="also inspect live w3wp.exe workers for a pre-fix engine "
+                         "still loaded in memory (needs elevation; Windows only)")
     args = ap.parse_args(argv)
 
     findings = []
@@ -333,6 +417,17 @@ def main(argv=None):
             v = read_file_version(path)
             fam, verdict, detail = classify(v, args.min_version)
             findings.append(Finding(path, v, fam, verdict, detail))
+
+    if args.check_running:
+        if os.name != "nt":
+            print("[--check-running] skipped: not running on Windows.")
+        else:
+            running = check_running_modules(args.min_version)
+            if running:
+                findings.extend(running)
+            else:
+                print("[--check-running] no running w3wp.exe workers have "
+                      "System.Web.dll loaded (nothing to recycle).")
 
     code = report(findings)
     if args.check_kb:
