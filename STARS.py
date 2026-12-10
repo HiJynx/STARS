@@ -47,7 +47,10 @@ References (see README.md for the full list):
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import os
+import platform
 import re
 import sys
 
@@ -295,13 +298,26 @@ def check_running_modules(min_override=None):
     return findings
 
 
-def check_kb():
-    """Print relevant installed hotfixes (informational, read-only)."""
+def overall_verdict(findings):
+    """Return (worst_verdict, exit_code) across all findings."""
+    worst = "PATCHED" if findings else "UNKNOWN"
+    for f in findings:
+        if f.verdict == "VULNERABLE":
+            worst = "VULNERABLE"
+            break
+        if f.verdict == "UNKNOWN" and worst != "VULNERABLE":
+            worst = "UNKNOWN"
+    return worst, {"PATCHED": 0, "VULNERABLE": 1, "UNKNOWN": 2}[worst]
+
+
+def gather_kb():
+    """Return {present: [...], available: bool, note?} for relevant hotfixes."""
+    data = {"present": [], "available": True}
     if os.name != "nt":
-        print("  [--check-kb] skipped: not running on Windows.")
-        return
+        data["available"] = False
+        data["note"] = "not running on Windows"
+        return data
     import subprocess
-    print("\nInstalled hotfixes relevant to the December 2026 .NET fix:")
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
@@ -310,14 +326,24 @@ def check_kb():
         )
         installed = {line.strip() for line in out.stdout.splitlines() if line.strip()}
     except Exception as exc:  # pragma: no cover
-        print("  could not enumerate hotfixes: %s" % exc)
+        data["available"] = False
+        data["note"] = "could not enumerate hotfixes: %s" % exc
+        return data
+    data["present"] = [kb for kb in RELEVANT_KBS if kb in installed]
+    return data
+
+
+def check_kb():
+    """Print relevant installed hotfixes (informational, read-only)."""
+    data = gather_kb()
+    if not data["available"]:
+        print("\n[--check-kb] skipped: %s" % data.get("note", "unavailable"))
         return
-    any_hit = False
-    for kb in RELEVANT_KBS:
-        if kb in installed:
-            any_hit = True
+    print("\nInstalled hotfixes relevant to the December 2026 .NET fix:")
+    if data["present"]:
+        for kb in data["present"]:
             print("  [present] %s" % kb)
-    if not any_hit:
+    else:
         print("  none of the tracked KBs were found. This does NOT prove exposure")
         print("  (a superseding cumulative update may have replaced them) -- rely")
         print("  on the System.Web.dll verdict above and Microsoft's advisory.")
@@ -332,7 +358,6 @@ def report(findings):
         print("No System.Web.dll engines were found to evaluate.")
         return 2
 
-    worst = "PATCHED"
     for f in findings:
         print("\nEngine: %s" % f.path)
         print("  Source       : %s" % ("running worker process" if f.kind == "running"
@@ -341,11 +366,8 @@ def report(findings):
         print("  File version : %s" % vtext(f.version))
         print("  Verdict      : %s" % f.verdict)
         print("  Detail       : %s" % f.detail)
-        if f.verdict == "VULNERABLE":
-            worst = "VULNERABLE"
-        elif f.verdict == "UNKNOWN" and worst != "VULNERABLE":
-            worst = "UNKNOWN"
 
+    worst, _ = overall_verdict(findings)
     print("\n" + "-" * 70)
     print("Overall: %s" % worst)
     if worst == "VULNERABLE":
@@ -359,7 +381,36 @@ def report(findings):
         print("All discovered ASP.NET engines are at or above the fixed build.")
     print("-" * 70)
 
-    return {"PATCHED": 0, "VULNERABLE": 1, "UNKNOWN": 2}[worst]
+    return overall_verdict(findings)[1]
+
+
+def build_json(findings, notes, kb_data):
+    """Assemble the machine-readable result document."""
+    worst, code = overall_verdict(findings)
+    doc = {
+        "tool": "STARS",
+        "cve": "CVE-2026-142748",
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc)
+                                 .replace(microsecond=0).isoformat(),
+        "host": platform.node(),
+        "overall": worst,
+        "exit_code": code,
+        "findings": [
+            {
+                "source": "running-worker" if f.kind == "running" else "on-disk",
+                "path": f.path,
+                "aspnet_line": f.family,
+                "version": vtext(f.version) if f.version else None,
+                "verdict": f.verdict,
+                "detail": f.detail,
+            }
+            for f in findings
+        ],
+        "notes": notes,
+    }
+    if kb_data is not None:
+        doc["hotfixes"] = kb_data
+    return doc
 
 
 def parse_version_string(s):
@@ -391,9 +442,13 @@ def main(argv=None):
     ap.add_argument("--check-running", action="store_true",
                     help="also inspect live w3wp.exe workers for a pre-fix engine "
                          "still loaded in memory (needs elevation; Windows only)")
+    ap.add_argument("--json", action="store_true",
+                    help="emit a machine-readable JSON document instead of the "
+                         "human-readable report (for monitoring pipelines)")
     args = ap.parse_args(argv)
 
     findings = []
+    notes = []
 
     if args.version is not None:
         fam, verdict, detail = classify(args.version, args.min_version)
@@ -402,11 +457,16 @@ def main(argv=None):
     else:
         if args.dll:
             paths = [args.dll]
-        else:
-            if os.name != "nt":
-                print("This checker reads the local Windows .NET engine. On a "
-                      "non-Windows host, pass --dll <path> or --version A.B.C.D.")
+        elif os.name != "nt":
+            msg = ("this checker reads the local Windows .NET engine; on a "
+                   "non-Windows host, pass --dll <path> or --version A.B.C.D")
+            if args.json:
+                notes.append(msg)
+                paths = []
+            else:
+                print("STARS: " + msg)
                 return 2
+        else:
             paths = discover_engine_paths()
 
         for path in paths:
@@ -420,15 +480,22 @@ def main(argv=None):
 
     if args.check_running:
         if os.name != "nt":
-            print("[--check-running] skipped: not running on Windows.")
+            notes.append("--check-running skipped: not running on Windows")
         else:
             running = check_running_modules(args.min_version)
             if running:
                 findings.extend(running)
             else:
-                print("[--check-running] no running w3wp.exe workers have "
-                      "System.Web.dll loaded (nothing to recycle).")
+                notes.append("--check-running: no running w3wp.exe workers have "
+                             "System.Web.dll loaded (nothing to recycle)")
 
+    if args.json:
+        kb_data = gather_kb() if args.check_kb else None
+        print(json.dumps(build_json(findings, notes, kb_data), indent=2))
+        return overall_verdict(findings)[1]
+
+    for n in notes:
+        print("[note] %s" % n)
     code = report(findings)
     if args.check_kb:
         check_kb()

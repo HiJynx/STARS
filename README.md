@@ -87,6 +87,9 @@ python STARS.py --check-kb
 # (catches "patched on disk but never restarted"; run from an elevated prompt)
 python STARS.py --check-running
 
+# Emit machine-readable JSON for a monitoring pipeline (combinable with the above)
+python STARS.py --check-running --check-kb --json
+
 # Check one specific assembly
 python STARS.py --dll "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
 
@@ -114,6 +117,40 @@ python STARS.py --min-version 4.8.4813.0 --dll "...\System.Web.dll"
 | `2` | Status **UNKNOWN** / nothing found / error |
 
 This makes STARS easy to drop into a configuration-management or monitoring check.
+
+### JSON output (`--json`)
+
+For pipelines, `--json` emits a single JSON document to stdout instead of the
+human report. Informational messages are carried in a `notes` array rather than
+printed, so stdout is always valid JSON. The process exit code still follows the
+0/1/2 convention, and the same value is mirrored as `exit_code` in the document.
+
+```json
+{
+  "tool": "STARS",
+  "cve": "CVE-2026-142748",
+  "generated_utc": "2026-12-10T03:11:46+00:00",
+  "host": "WEB01",
+  "overall": "VULNERABLE",
+  "exit_code": 1,
+  "findings": [
+    {
+      "source": "on-disk",
+      "path": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\System.Web.dll",
+      "aspnet_line": "4.8",
+      "version": "4.8.4700.0",
+      "verdict": "VULNERABLE",
+      "detail": "fixed build for this line is 4.8.4813.0"
+    }
+  ],
+  "notes": [],
+  "hotfixes": { "present": ["KB5137287"], "available": true }
+}
+```
+
+`source` is `on-disk` for discovered/`--dll`/`--version` engines and
+`running-worker` for `--check-running` findings. The `hotfixes` key appears only
+when `--check-kb` is passed.
 
 ## How verification works
 
