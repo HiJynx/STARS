@@ -49,22 +49,41 @@ import os
 import sys
 
 # --- Known fixed builds -------------------------------------------------------
-# "A System.Web.dll at or above this build on the given line is PATCHED."
-# Source: December 8, 2026 .NET Framework security update coverage. ALWAYS
-# re-confirm against Microsoft's Security Update Guide for your exact OS/SKU --
-# vendor sources disagreed on some KB numbers, so treat these as a floor and
-# verify. Override at runtime with --min-version if Microsoft lists a different
-# fixed build for your platform.
+# "A System.Web.dll at or above the matching branch build is PATCHED."
+#
+# Source: December 8, 2026 .NET Framework security update coverage for
+# CVE-2026-142748, as reported by multiple vendor write-ups citing Microsoft's
+# KB file lists. ALWAYS re-confirm against Microsoft's Security Update Guide for
+# your exact OS/SKU before acting -- the numbers below come from third-party
+# summaries, not the MSRC advisory directly. Override at runtime with
+# --min-version if Microsoft lists a different fixed build for your platform.
+#
+# Several lines are serviced on per-OS branches that occupy distinct build-number
+# ranges, so a single global threshold would risk a false "patched" verdict
+# (e.g. an unpatched Server 2019 build sitting above the Server 2016 fixed
+# build). classify() therefore selects the branch by build-number range.
 FIXED_BUILDS = {
-    "4.8.1": (4, 8, 9366, 0),   # .NET Framework 4.8.1
-    "4.8":   (4, 8, 4813, 0),   # .NET Framework 4.8
+    # .NET Framework 4.8 (System.Web.dll under v4.0.30319, FileVersion 4.8.4xxx)
+    "4.8":              (4, 8, 4813, 0),
+    # .NET Framework 4.8.1 (FileVersion 4.8.9xxx; Win11 26H2 on a 4.8.100xx branch)
+    "4.8.1":            (4, 8, 9366, 0),
+    "4.8.1-win11-26h2": (4, 8, 10011, 0),
+    # .NET Framework 4.6.2 through 4.7.2 (FileVersion 4.7.xxxx) -- uniform build
+    "4.6.2-4.7.2":      (4, 7, 4152, 0),
+    # .NET Framework 3.5 (CLR2 System.Web.dll under v2.0.50727) -- per-OS branches
+    "3.5-server2016":   (2, 0, 50727, 8990),   # Server 2016 / Windows 10 1607
+    "3.5-server2019":   (2, 0, 50727, 9077),   # Server 2019 / Windows 10 1809
+    "3.5-current":      (2, 0, 50727, 9192),   # other supported versions
 }
+
+VERIFY_NOTE = ("per-OS build inferred from range; confirm against Microsoft's "
+               "advisory")
 
 # Relevant December 2026 KB articles (informational only; --check-kb). The exact
 # KB depends on Windows version/SKU -- consult Microsoft's advisory. These are
 # the ones repeatedly cited for the .NET Framework fix.
 RELEVANT_KBS = [
-    "KB5137282", "KB5137287", "KB5137289", "KB5137295",
+    "KB5137282", "KB5137287", "KB5137289", "KB5137290", "KB5137295",
     "KB5137284", "KB5139776", "KB5134786",
 ]
 
@@ -143,32 +162,43 @@ def classify(version, min_override=None):
 
     major, minor, build = version[0], version[1], version[2]
 
+    # Each entry resolves to a (family label, fixed-build threshold, note).
+    fam = thr = None
+    note = "fixed build for this line is %s"
+
     if (major, minor) == (4, 8):
-        # 4.8.1 engines carry a 9xxx build; 4.8 engines a 4xxx build.
-        if build >= 9000:
-            thr = FIXED_BUILDS["4.8.1"]
-            fam = "4.8.1"
+        # Distinguish 4.8 (4.8.4xxx), 4.8.1 (4.8.9xxx) and the Win11 26H2
+        # 4.8.1 branch (4.8.100xx) by the third version field.
+        if build >= 10000:
+            fam, thr = "4.8.1 (Windows 11 26H2 branch)", FIXED_BUILDS["4.8.1-win11-26h2"]
+        elif build >= 9000:
+            fam, thr = "4.8.1", FIXED_BUILDS["4.8.1"]
         else:
-            thr = FIXED_BUILDS["4.8"]
-            fam = "4.8"
-        ok = version >= thr
-        return (fam,
-                "PATCHED" if ok else "VULNERABLE",
-                "fixed build for %s is %s" % (fam, vtext(thr)))
+            fam, thr = "4.8", FIXED_BUILDS["4.8"]
 
-    if (major, minor) in {(4, 7), (4, 6)}:
-        return ("4.6.2-4.7.2", "UNKNOWN",
-                "this line is serviced by the OS cumulative update; the exact "
-                "fixed build is not baked into this tool. Verify via --check-kb "
-                "and Microsoft's advisory.")
+    elif (major, minor) in {(4, 7), (4, 6)}:
+        # 4.6.2 through 4.7.2 all land on the same fixed System.Web.dll build.
+        fam, thr = "4.6.2-4.7.2", FIXED_BUILDS["4.6.2-4.7.2"]
 
-    if major == 2:
-        return ("3.5 / 2.0", "UNKNOWN",
-                "serviced by the OS cumulative update; verify via --check-kb "
-                "and Microsoft's advisory.")
+    elif major == 2 and build == 50727:
+        # .NET 3.5 (CLR2). The servicing build is the 4th field, and each OS
+        # branch occupies a distinct range -- pick by range to avoid a false
+        # "patched" when an unpatched host sits above another branch's build.
+        servicing = version[3]
+        if servicing < 9000:
+            fam, thr = "3.5 (Server 2016 / Win10 1607 branch)", FIXED_BUILDS["3.5-server2016"]
+        elif servicing < 9100:
+            fam, thr = "3.5 (Server 2019 / Win10 1809 branch)", FIXED_BUILDS["3.5-server2019"]
+        else:
+            fam, thr = "3.5 (current branch)", FIXED_BUILDS["3.5-current"]
+        note = "fixed build for this branch is %s; " + VERIFY_NOTE
 
-    return ("unrecognized (%s)" % vtext(version), "UNKNOWN",
-            "not a recognized ASP.NET engine line; verify manually")
+    if thr is None:
+        return ("unrecognized (%s)" % vtext(version), "UNKNOWN",
+                "not a recognized ASP.NET engine line; verify manually")
+
+    ok = version >= thr
+    return (fam, "PATCHED" if ok else "VULNERABLE", note % vtext(thr))
 
 
 # --- Discovery ----------------------------------------------------------------

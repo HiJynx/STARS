@@ -49,14 +49,22 @@ result without putting a production server at risk.
 | ASP.NET line | `System.Web.dll` fixed build (at or above = patched) |
 |---|---|
 | .NET Framework 4.8 | `4.8.4813.0` |
-| .NET Framework 4.8.1 | `4.8.9366.0` |
-| .NET Framework 3.5 / 4.6.2–4.7.2 | serviced by the OS cumulative update — STARS reports `UNKNOWN` and points you to the advisory rather than guessing |
+| .NET Framework 4.8.1 | `4.8.9366.0` (Windows 11 26H2: `4.8.10011.0`) |
+| .NET Framework 4.6.2 – 4.7.2 | `4.7.4152.0` |
+| .NET Framework 3.5 — Server 2016 / Win10 1607 | `2.0.50727.8990` |
+| .NET Framework 3.5 — Server 2019 / Win10 1809 | `2.0.50727.9077` |
+| .NET Framework 3.5 — other supported versions | `2.0.50727.9192` |
 
-> Vendor write-ups disagreed on some KB numbers, and a later cumulative update can
-> supersede the December package. Treat the table above as a floor and **always
-> confirm against Microsoft's Security Update Guide** for your exact OS/SKU. You
-> can override the threshold with `--min-version` if Microsoft lists a different
-> fixed build for your platform.
+Several lines are serviced on **per-OS branches** that occupy different
+build-number ranges. STARS picks the matching branch by range rather than using a
+single global threshold, so an unpatched host that happens to sit above a
+*different* branch's fixed build is still correctly flagged `VULNERABLE`.
+
+> These build numbers come from third-party advisories citing Microsoft's KB file
+> lists, not the MSRC advisory directly, and a later cumulative update can
+> supersede the December package. **Always confirm against Microsoft's Security
+> Update Guide** for your exact OS/SKU. You can override the threshold with
+> `--min-version` if Microsoft lists a different fixed build for your platform.
 
 ## Requirements
 
@@ -87,9 +95,9 @@ python STARS.py --min-version 4.8.4813.0 --dll "...\System.Web.dll"
 
 | Verdict | Meaning |
 |---|---|
-| `PATCHED` | The engine build is at or above the fixed build for its line. |
+| `PATCHED` | The engine build is at or above the fixed build for its line/branch. |
 | `VULNERABLE` | The engine build predates the fix — install the update and restart. |
-| `UNKNOWN` | Could not confirm automatically (unrecognized line, file missing, or a line serviced by the OS cumulative update). Use `--check-kb` and verify against Microsoft's advisory. |
+| `UNKNOWN` | Could not confirm automatically (unrecognized line or file missing). Use `--check-kb` and verify against Microsoft's advisory. |
 
 ### Exit codes
 
@@ -112,7 +120,8 @@ from `Get-HotFix`. STARS therefore:
    `…\Microsoft.NET\Framework\` and `…\Framework64\` (both `v4.0.30319` and
    `v2.0.50727`).
 2. Reads the file's version resource.
-3. Determines the ASP.NET line from the version and compares against the fixed build.
+3. Determines the ASP.NET line **and OS servicing branch** from the version, and
+   compares against that branch's fixed build.
 4. Reports the worst status across all engines found.
 
 `--check-kb` is offered as a secondary, informational signal only.
@@ -125,6 +134,8 @@ from `Get-HotFix`. STARS therefore:
 - [CERT-EU advisory 2026-024](https://www.cert.europa.eu/publications/security-advisories/2026-024/)
 - [Qualys — find and fix exploited ASP.NET servers](https://blog.qualys.com/vulnerabilities-threat-research/2026/12/09/nemesiis-cve-2026-142748-find-and-fix-exploited-asp-net-servers-now)
 - [Bitdefender technical advisory](https://www.bitdefender.com/en-au/blog/businessinsights/technical-advisory-nemesiis-rce-in-iis-and-aspnet-framework-cve-2026-142748)
+- [Richard Hicks — NemesIIS per-OS KB/build mapping (NDES)](https://directaccess.richardhicks.com/2026/12/09/nemesiis-and-microsoft-ndes-patch-now/)
+- [Outpost24 — December 2026 Patch Tuesday IIS fixes](https://outpost24.com/blog/december-2026-patch-tuesday-iis-fixes/)
 - [Wiz — CVE-2026-142748 overview](https://www.wiz.io/blog/cve-2026-142748-asp-net-framework-remote-code-execution-vulnerability)
 - Microsoft Security Update Guide — **the authoritative KB/fixed-build mapping for your OS/SKU**
 
